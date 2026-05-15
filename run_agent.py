@@ -12272,6 +12272,60 @@ class AIAgent:
                 should_review_memory=_should_review_memory,
             )
 
+        # Post-injection preflight compression. The earlier preflight preserves
+        # old behavior for stored history, but memory/plugin context is fetched
+        # after that point so it used to be invisible to the threshold check.
+        # Count the ephemeral injection text here so automatic memory context
+        # cannot push a request past the compression threshold without a pass.
+        _injection_text_for_estimate = ""
+        if _ext_prefetch_cache:
+            _injection_text_for_estimate += build_memory_context_block(_ext_prefetch_cache)
+        if _plugin_user_context:
+            if _injection_text_for_estimate:
+                _injection_text_for_estimate += "\n\n"
+            _injection_text_for_estimate += _plugin_user_context
+        if (
+            _injection_text_for_estimate
+            and self.compression_enabled
+            and len(messages) > self.context_compressor.protect_first_n
+                                + self.context_compressor.protect_last_n + 1
+        ):
+            _post_injection_tokens = estimate_request_tokens_rough(
+                messages,
+                system_prompt=active_system_prompt or "",
+                tools=self.tools or None,
+            ) + max(1, len(_injection_text_for_estimate) // 4)
+            if _post_injection_tokens >= self.context_compressor.threshold_tokens:
+                logger.info(
+                    "Post-injection preflight compression: ~%s tokens >= %s threshold (model %s, ctx %s)",
+                    f"{_post_injection_tokens:,}",
+                    f"{self.context_compressor.threshold_tokens:,}",
+                    self.model,
+                    f"{self.context_compressor.context_length:,}",
+                )
+                for _pass in range(3):
+                    _orig_len = len(messages)
+                    messages, active_system_prompt = self._compress_context(
+                        messages, system_message, approx_tokens=_post_injection_tokens,
+                        task_id=effective_task_id,
+                    )
+                    if len(messages) >= _orig_len:
+                        break
+                    conversation_history = None
+                    current_turn_user_idx = len(messages) - 1
+                    self._empty_content_retries = 0
+                    self._thinking_prefill_retries = 0
+                    self._last_content_with_tools = None
+                    self._last_content_tools_all_housekeeping = False
+                    self._mute_post_response = False
+                    _post_injection_tokens = estimate_request_tokens_rough(
+                        messages,
+                        system_prompt=active_system_prompt or "",
+                        tools=self.tools or None,
+                    ) + max(1, len(_injection_text_for_estimate) // 4)
+                    if _post_injection_tokens < self.context_compressor.threshold_tokens:
+                        break
+
         while (api_call_count < self.max_iterations and self.iteration_budget.remaining > 0) or self._budget_grace_call:
             # Reset per-turn checkpoint dedup so each iteration can take one snapshot
             self._checkpoint_mgr.new_turn()
